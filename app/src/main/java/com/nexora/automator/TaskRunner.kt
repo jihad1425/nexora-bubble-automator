@@ -15,6 +15,8 @@ enum class BotStep {
 
 object TaskRunner {
     @Volatile var isRunning = false
+    @Volatile var sessionId = 0L
+
     var allRows: List<TaskRow> = emptyList()
     var queue: ArrayDeque<TaskRow> = ArrayDeque()
     var currentRow: TaskRow? = null
@@ -26,6 +28,7 @@ object TaskRunner {
     var onStateChanged: (() -> Unit)? = null
 
     fun load(rows: List<TaskRow>) {
+        sessionId = System.currentTimeMillis()
         ResultStore.clear()
         allRows = rows
         queue = ArrayDeque(rows)
@@ -63,26 +66,21 @@ object TaskRunner {
         notifyUi()
     }
 
-    fun recordDuplicate(uid: String) {
-        if (uid.isNotBlank()) {
-            ResultStore.submittedUids.remove(uid)
-            if (!ResultStore.duplicateUids.contains(uid)) ResultStore.duplicateUids.add(uid)
-        }
+    // এই ফাইলের প্রতিটা রো-ই চলবে; বট ডুপ্লিকেট বললে শুধু এই রান-এর Duplicate লিস্টে যাবে
+    fun recordDuplicate(row: TaskRow) {
+        ResultStore.duplicateUids.add("${row.uid} (#${row.rowNumber})")
         advanceNext(restartWithStart = true)
     }
 
-    fun recordSubmitted(uid: String) {
-        if (uid.isNotBlank()) {
-            ResultStore.duplicateUids.remove(uid)
-            if (!ResultStore.submittedUids.contains(uid)) ResultStore.submittedUids.add(uid)
-        }
+    fun recordSubmitted(row: TaskRow) {
+        ResultStore.submittedUids.add("${row.uid} (#${row.rowNumber})")
         advanceNext(restartWithStart = false)
     }
 
     fun restartCurrentWithStart() {
         retryCount++
         if (retryCount > MAX_RETRIES) {
-            currentRow?.let { recordDuplicate(it.uid) }
+            currentRow?.let { recordDuplicate(it) }
             return
         }
         step = BotStep.RESET_START
@@ -94,17 +92,18 @@ object TaskRunner {
         currentRow = if (queue.isNotEmpty()) queue.removeFirst() else null
 
         if (currentRow == null) {
-            // শেষ অ্যানালাইসিস: কোনো UID বাদ পড়ে থাকলে আবার কিউতে নেওয়া
             if (!auditDone) {
                 auditDone = true
-                val doneSet = (ResultStore.submittedUids + ResultStore.duplicateUids).toSet()
-                val missing = allRows.filter { it.uid !in doneSet }
-                if (missing.isNotEmpty()) {
-                    queue = ArrayDeque(missing)
-                    currentRow = queue.removeFirst()
-                    step = BotStep.RESET_START
-                    notifyUi()
-                    return
+                val processedCount = ResultStore.submittedUids.size + ResultStore.duplicateUids.size
+                if (processedCount < allRows.size) {
+                    val remaining = allRows.drop(processedCount)
+                    if (remaining.isNotEmpty()) {
+                        queue = ArrayDeque(remaining)
+                        currentRow = queue.removeFirst()
+                        step = BotStep.RESET_START
+                        notifyUi()
+                        return
+                    }
                 }
             }
             stop()
