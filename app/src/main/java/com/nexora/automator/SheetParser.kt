@@ -4,6 +4,7 @@ import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.BufferedReader
 import java.io.InputStream
+import java.math.BigDecimal
 import java.util.zip.ZipInputStream
 
 data class TaskRow(
@@ -31,14 +32,28 @@ object SheetParser {
 
         for (i in startIdx until matrix.size) {
             val cols = matrix[i]
-            val uid = cols.getOrElse(0) { "" }.trim()
+            val uid = normalizeNumericId(cols.getOrElse(0) { "" })
             val twoFa = cols.getOrElse(1) { "" }.trim()
-            val cookies = if (cols.size > 2) cols.drop(2).joinToString(" ").trim() else ""
+            val cookies = if (cols.size > 2) cols.drop(2).joinToString(";").trim() else ""
             if (uid.isNotEmpty()) {
-                rows.add(TaskRow(i + 1, uid, twoFa, cookies))
+                rows.add(TaskRow(rowNumber = i + 1, uid = uid, twoFa = twoFa, cookies = cookies))
             }
         }
         return rows
+    }
+
+    private fun normalizeNumericId(raw: String): String {
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty()) return ""
+        return try {
+            if (cleaned.contains('e', ignoreCase = true) || cleaned.endsWith(".0")) {
+                BigDecimal(cleaned).stripTrailingZeros().toPlainString()
+            } else {
+                cleaned
+            }
+        } catch (_: Exception) {
+            cleaned
+        }
     }
 
     private fun looksLikeHeader(row: List<String>): Boolean {
@@ -65,7 +80,8 @@ object SheetParser {
                     name == "xl/sharedstrings.xml" -> {
                         sharedStrings.addAll(parseSharedStrings(zip.readBytes().inputStream()))
                     }
-                    name == "xl/worksheets/sheet1.xml" || (sheetXml == null && name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml")) -> {
+                    name == "xl/worksheets/sheet1.xml" ||
+                        (sheetXml == null && name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml")) -> {
                         sheetXml = zip.readBytes()
                     }
                 }
@@ -89,20 +105,14 @@ object SheetParser {
 
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
-                XmlPullParser.START_TAG -> {
-                    if (parser.name == "si") {
-                        inSi = true
-                        current.clear()
-                    }
+                XmlPullParser.START_TAG -> if (parser.name == "si") {
+                    inSi = true
+                    current.clear()
                 }
-                XmlPullParser.TEXT -> {
-                    if (inSi) current.append(parser.text)
-                }
-                XmlPullParser.END_TAG -> {
-                    if (parser.name == "si") {
-                        list.add(current.toString())
-                        inSi = false
-                    }
+                XmlPullParser.TEXT -> if (inSi) current.append(parser.text)
+                XmlPullParser.END_TAG -> if (parser.name == "si") {
+                    list.add(current.toString())
+                    inSi = false
                 }
             }
             event = parser.next()
@@ -126,38 +136,31 @@ object SheetParser {
 
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
-                XmlPullParser.START_TAG -> {
-                    when (parser.name) {
-                        "row" -> currentRow = mutableMapOf()
-                        "c" -> {
-                            cellType = parser.getAttributeValue(null, "t")
-                            val ref = parser.getAttributeValue(null, "r") ?: "A1"
-                            colIndex = colRefToIndex(ref)
-                            valueBuf.clear()
-                        }
-                        "v", "t" -> inV = true
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "row" -> currentRow = mutableMapOf()
+                    "c" -> {
+                        cellType = parser.getAttributeValue(null, "t")
+                        val ref = parser.getAttributeValue(null, "r") ?: "A1"
+                        colIndex = colRefToIndex(ref)
+                        valueBuf.clear()
                     }
+                    "v", "t" -> inV = true
                 }
-                XmlPullParser.TEXT -> {
-                    if (inV) valueBuf.append(parser.text)
-                }
-                XmlPullParser.END_TAG -> {
-                    when (parser.name) {
-                        "v", "t" -> inV = false
-                        "c" -> {
-                            val raw = valueBuf.toString()
-                            val resolved = if (cellType == "s") {
-                                sharedStrings.getOrElse(raw.toIntOrNull() ?: -1) { raw }
-                            } else raw
-                            currentRow[colIndex] = resolved
+                XmlPullParser.TEXT -> if (inV) valueBuf.append(parser.text)
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "v", "t" -> inV = false
+                    "c" -> {
+                        val raw = valueBuf.toString()
+                        val resolved = if (cellType == "s") {
+                            sharedStrings.getOrElse(raw.toIntOrNull() ?: -1) { raw }
+                        } else {
+                            raw
                         }
-                        "row" -> {
-                            if (currentRow.isNotEmpty()) {
-                                val maxCol = currentRow.keys.maxOrNull() ?: 0
-                                val rowList = (0..maxCol).map { currentRow[it] ?: "" }
-                                rows.add(rowList)
-                            }
-                        }
+                        currentRow[colIndex] = resolved
+                    }
+                    "row" -> if (currentRow.isNotEmpty()) {
+                        val maxCol = currentRow.keys.maxOrNull() ?: 0
+                        rows.add((0..maxCol).map { currentRow[it] ?: "" })
                     }
                 }
             }
@@ -169,9 +172,7 @@ object SheetParser {
     private fun colRefToIndex(ref: String): Int {
         var idx = 0
         for (ch in ref) {
-            if (ch.isLetter()) {
-                idx = idx * 26 + (ch.uppercaseChar().code - 'A'.code + 1)
-            } else break
+            if (ch.isLetter()) idx = idx * 26 + (ch.uppercaseChar().code - 'A'.code + 1) else break
         }
         return (idx - 1).coerceAtLeast(0)
     }
@@ -180,11 +181,9 @@ object SheetParser {
 object ResultStore {
     val submittedUids = mutableListOf<String>()
     val duplicateUids = mutableListOf<String>()
-    val failedEntries = mutableListOf<String>()
 
     fun clear() {
         submittedUids.clear()
         duplicateUids.clear()
-        failedEntries.clear()
     }
 }
