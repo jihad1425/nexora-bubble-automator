@@ -18,13 +18,14 @@ class BotAccessibilityService : AccessibilityService() {
     private var waitStartAt = 0L
     private var lastSentKey = ""
     private var lastHandledUid = ""
-    private var lastDuplicateUid = ""
+    private var cancelSentForUid = ""
+    private val processedResultKeys = HashSet<String>()
 
     private val loopRunnable = object : Runnable {
         override fun run() {
             if (!TaskRunner.isRunning) return
-            stepPromptAware()
-            handler.postDelayed(this, 2200L)
+            stepFastFriendly()
+            handler.postDelayed(this, 900L)
         }
     }
 
@@ -36,9 +37,9 @@ class BotAccessibilityService : AccessibilityService() {
         if (!TaskRunner.isRunning) return
         val pkg = event?.packageName?.toString() ?: return
         if (pkg == packageName) return
-        if (System.currentTimeMillis() - lastActionAt > 1600L) {
+        if (System.currentTimeMillis() - lastActionAt > 650L) {
             handler.removeCallbacks(loopRunnable)
-            handler.postDelayed(loopRunnable, 900L)
+            handler.postDelayed(loopRunnable, 350L)
         }
     }
 
@@ -46,10 +47,10 @@ class BotAccessibilityService : AccessibilityService() {
         handler.removeCallbacks(loopRunnable)
         stepStartedAt = System.currentTimeMillis()
         waitStartAt = 0L
-        handler.postDelayed(loopRunnable, 600L)
+        handler.postDelayed(loopRunnable, 250L)
     }
 
-    private fun stepPromptAware() {
+    private fun stepFastFriendly() {
         val row = TaskRunner.currentRow ?: run {
             TaskRunner.stop()
             FloatingBubbleService.instance?.syncBubbleState()
@@ -61,57 +62,82 @@ class BotAccessibilityService : AccessibilityService() {
             stepStartedAt = System.currentTimeMillis()
             waitStartAt = 0L
             lastSentKey = ""
+            cancelSentForUid = ""
         }
 
         val now = System.currentTimeMillis()
-        if (now - lastActionAt < 1800L) return
+        if (now - lastActionAt < 750L) return
 
         val root = rootInActiveWindow ?: return
         val text = collectAllText(root)
         if (text.isBlank()) return
 
-        val latestChunk = text.takeLast(900)
+        val recentChunk = text.takeLast(650)
+        val chunkHash = recentChunk.hashCode()
 
-        // ১. ডুপ্লিকেট UID ধরা পড়লে সাথে সাথে বাইপাস (2FA/Cookies পাঠাবে না)
+        // ১. সফল সাবমিশন (শুধু WAIT_RESULT-এ এবং নতুন হ্যাশে একবারই)
+        val isSuccess =
+            recentChunk.contains("Facebook task submitted successfully", ignoreCase = true) ||
+                recentChunk.contains("submitted successfully", ignoreCase = true)
+
+        if (isSuccess && TaskRunner.step == BotStep.WAIT_RESULT) {
+            val resultKey = "OK:${row.uid}:$chunkHash"
+            if (processedResultKeys.add(resultKey)) {
+                waitStartAt = 0L
+                lastSentKey = ""
+                cancelSentForUid = ""
+                TaskRunner.recordSubmitted(row.uid)
+                stepStartedAt = now
+                lastActionAt = now
+                FloatingBubbleService.instance?.syncBubbleState()
+                return
+            }
+        }
+
+        // ২. ডুপ্লিকেট UID: লগ করে মাত্র ১বার Cancel / বাতিল
         val isDuplicate =
-            latestChunk.contains("আগে থেকেই একবার সাবমিট করা হয়েছে", ignoreCase = true) ||
-                latestChunk.contains("ভিন্ন একটি সঠিক UID", ignoreCase = true) ||
-                latestChunk.contains("duplicate", ignoreCase = true) ||
-                latestChunk.contains("already submitted", ignoreCase = true)
+            recentChunk.contains("আগে থেকেই একবার সাবমিট করা হয়েছে", ignoreCase = true) ||
+                recentChunk.contains("ভিন্ন একটি সঠিক UID", ignoreCase = true) ||
+                recentChunk.contains("duplicate", ignoreCase = true) ||
+                recentChunk.contains("already submitted", ignoreCase = true)
 
-        if (isDuplicate && lastDuplicateUid != row.uid) {
-            lastDuplicateUid = row.uid
-            waitStartAt = 0L
-            lastSentKey = ""
-            TaskRunner.recordDuplicate(row.uid)
-            clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))
-            sendStartOnce(root, now, cooldownMs = 15000L)
-            TaskRunner.step = BotStep.CLICK_TASKS
-            stepStartedAt = now
-            lastActionAt = now
+        if (isDuplicate) {
+            val dupKey = "DUP:${row.uid}:$chunkHash"
+            if (processedResultKeys.add(dupKey)) {
+                waitStartAt = 0L
+                lastSentKey = ""
+                TaskRunner.recordDuplicate(row.uid)
+                stepStartedAt = now
+                lastActionAt = now
+            }
+
+            if (cancelSentForUid != row.uid) {
+                if (clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))) {
+                    cancelSentForUid = row.uid
+                    TaskRunner.step = BotStep.CLICK_TASKS
+                    stepStartedAt = now
+                    lastActionAt = now
+                } else if (now - stepStartedAt > 4500L) {
+                    cancelSentForUid = row.uid
+                    sendStartOnce(root, now, cooldownMs = 10000L)
+                    TaskRunner.step = BotStep.CLICK_TASKS
+                    stepStartedAt = now
+                    lastActionAt = now
+                }
+            }
             FloatingBubbleService.instance?.syncBubbleState()
             return
         }
 
-        // ২. সফল সাবমিশন
-        if (latestChunk.contains("submitted successfully", ignoreCase = true) ||
-            latestChunk.contains("successfully", ignoreCase = true)
-        ) {
-            waitStartAt = 0L
-            lastSentKey = ""
-            lastDuplicateUid = ""
-            TaskRunner.recordSubmitted(row.uid)
-            stepStartedAt = now
-            lastActionAt = now
-            FloatingBubbleService.instance?.syncBubbleState()
-            return
-        }
-
-        // ৩. Prompt-aware স্টেপ ফ্লো
+        // ৩. দ্রুত ও নির্ভুল স্টেপ ফ্লো
         when (TaskRunner.step) {
             BotStep.RESET_START -> {
-                clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))
-                if (sendStartOnce(root, now, cooldownMs = 12000L)) {
+                if (cancelSentForUid != row.uid && clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))) {
+                    cancelSentForUid = row.uid
+                    TaskRunner.step = BotStep.CLICK_TASKS
+                    stepStartedAt = now
+                    lastActionAt = now
+                } else if (sendStartOnce(root, now, cooldownMs = 9000L)) {
                     TaskRunner.step = BotStep.CLICK_TASKS
                     stepStartedAt = now
                     lastActionAt = now
@@ -123,8 +149,8 @@ class BotAccessibilityService : AccessibilityService() {
                     TaskRunner.step = BotStep.CLICK_FB_TASK
                     stepStartedAt = now
                     lastActionAt = now
-                } else if (now - stepStartedAt > 12000L) {
-                    sendStartOnce(root, now, cooldownMs = 15000L)
+                } else if (now - stepStartedAt > 7000L) {
+                    sendStartOnce(root, now, cooldownMs = 10000L)
                     stepStartedAt = now
                     lastActionAt = now
                 }
@@ -135,8 +161,8 @@ class BotAccessibilityService : AccessibilityService() {
                     TaskRunner.step = BotStep.CLICK_2FA_COOKIES
                     stepStartedAt = now
                     lastActionAt = now
-                } else if (now - stepStartedAt > 14000L) {
-                    sendStartOnce(root, now, cooldownMs = 15000L)
+                } else if (now - stepStartedAt > 8000L) {
+                    sendStartOnce(root, now, cooldownMs = 10000L)
                     TaskRunner.step = BotStep.CLICK_TASKS
                     stepStartedAt = now
                     lastActionAt = now
@@ -148,8 +174,8 @@ class BotAccessibilityService : AccessibilityService() {
                     TaskRunner.step = BotStep.SEND_UID
                     stepStartedAt = now
                     lastActionAt = now
-                } else if (now - stepStartedAt > 14000L) {
-                    sendStartOnce(root, now, cooldownMs = 15000L)
+                } else if (now - stepStartedAt > 8000L) {
+                    sendStartOnce(root, now, cooldownMs = 10000L)
                     TaskRunner.step = BotStep.CLICK_TASKS
                     stepStartedAt = now
                     lastActionAt = now
@@ -157,7 +183,7 @@ class BotAccessibilityService : AccessibilityService() {
             }
 
             BotStep.SEND_UID -> {
-                if (asksForUid(latestChunk) || now - stepStartedAt > 2500L) {
+                if (asksForUid(recentChunk) || now - stepStartedAt > 1200L) {
                     if (sendOnce(root, row.uid, "${row.uid}:uid")) {
                         TaskRunner.step = BotStep.SEND_2FA
                         stepStartedAt = now
@@ -167,15 +193,14 @@ class BotAccessibilityService : AccessibilityService() {
             }
 
             BotStep.SEND_2FA -> {
-                // বট আসলেই 2FA চাইলে তবেই পাঠাবে
-                if (asksFor2Fa(latestChunk)) {
+                if (asksFor2Fa(recentChunk)) {
                     if (sendOnce(root, row.twoFa, "${row.uid}:2fa")) {
                         TaskRunner.step = BotStep.SEND_COOKIES
                         stepStartedAt = now
                         lastActionAt = now
                     }
-                } else if (now - stepStartedAt > 25000L) {
-                    sendStartOnce(root, now, cooldownMs = 15000L)
+                } else if (now - stepStartedAt > 14000L) {
+                    sendStartOnce(root, now, cooldownMs = 10000L)
                     TaskRunner.step = BotStep.CLICK_TASKS
                     stepStartedAt = now
                     lastActionAt = now
@@ -183,15 +208,14 @@ class BotAccessibilityService : AccessibilityService() {
             }
 
             BotStep.SEND_COOKIES -> {
-                // বট আসলেই Cookies চাইলে তবেই পাঠাবে
-                if (asksForCookies(latestChunk)) {
+                if (asksForCookies(recentChunk)) {
                     if (sendOnce(root, row.cookies, "${row.uid}:cookies")) {
                         TaskRunner.step = BotStep.CLICK_OK_DONE
                         stepStartedAt = now
                         lastActionAt = now
                     }
-                } else if (now - stepStartedAt > 25000L) {
-                    sendStartOnce(root, now, cooldownMs = 15000L)
+                } else if (now - stepStartedAt > 14000L) {
+                    sendStartOnce(root, now, cooldownMs = 10000L)
                     TaskRunner.step = BotStep.CLICK_TASKS
                     stepStartedAt = now
                     lastActionAt = now
@@ -208,7 +232,7 @@ class BotAccessibilityService : AccessibilityService() {
 
             BotStep.WAIT_RESULT -> {
                 if (waitStartAt == 0L) waitStartAt = now
-                if (now - waitStartAt > 20000L) {
+                if (now - waitStartAt > 10000L) {
                     waitStartAt = 0L
                     lastSentKey = ""
                     TaskRunner.restartCurrentWithStart()
@@ -223,25 +247,22 @@ class BotAccessibilityService : AccessibilityService() {
         FloatingBubbleService.instance?.syncBubbleState()
     }
 
-    private fun asksForUid(chunk: String): Boolean {
-        return chunk.contains("UID", ignoreCase = true) ||
+    private fun asksForUid(chunk: String): Boolean =
+        chunk.contains("UID", ignoreCase = true) ||
             chunk.contains("ইউআইডি", ignoreCase = true) ||
             chunk.contains("User ID", ignoreCase = true)
-    }
 
-    private fun asksFor2Fa(chunk: String): Boolean {
-        return chunk.contains("2FA", ignoreCase = true) ||
+    private fun asksFor2Fa(chunk: String): Boolean =
+        chunk.contains("2FA", ignoreCase = true) ||
             chunk.contains("two-factor", ignoreCase = true) ||
             chunk.contains("authenticator", ignoreCase = true) ||
             chunk.contains("2fa key", ignoreCase = true)
-    }
 
-    private fun asksForCookies(chunk: String): Boolean {
-        return chunk.contains("cookie", ignoreCase = true) ||
+    private fun asksForCookies(chunk: String): Boolean =
+        chunk.contains("cookie", ignoreCase = true) ||
             chunk.contains("কুকিজ", ignoreCase = true) ||
             chunk.contains("datr", ignoreCase = true) ||
             chunk.contains("c_user", ignoreCase = true)
-    }
 
     private fun sendStartOnce(root: AccessibilityNodeInfo, now: Long, cooldownMs: Long): Boolean {
         if (now - lastStartSentAt < cooldownMs) return false
