@@ -7,7 +7,9 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -19,6 +21,7 @@ import androidx.core.app.NotificationCompat
 
 class FloatingBubbleService : Service() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private lateinit var params: WindowManager.LayoutParams
     private var iconView: ImageView? = null
@@ -98,10 +101,7 @@ class FloatingBubbleService : Service() {
     private fun onOneClickToggle() {
         if (!TaskRunner.isRunning && !BotAccessibilityService.isServiceEnabled()) {
             Toast.makeText(this, "Accessibility চালু করুন", Toast.LENGTH_SHORT).show()
-            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
 
@@ -109,17 +109,19 @@ class FloatingBubbleService : Service() {
         syncBubbleState()
         if (active) {
             BotAccessibilityService.instance?.startLoopNow()
-            Toast.makeText(this, "Automation ON", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "ON", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "Automation OFF", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "OFF", Toast.LENGTH_SHORT).show()
         }
     }
 
     fun syncBubbleState() {
         val v = iconView ?: return
-        v.setBackgroundResource(
-            if (TaskRunner.isRunning) R.drawable.bg_bubble_on else R.drawable.bg_bubble_off
-        )
+        mainHandler.post {
+            v.setBackgroundResource(
+                if (TaskRunner.isRunning) R.drawable.bg_bubble_on else R.drawable.bg_bubble_off
+            )
+        }
     }
 
     private fun startAsForeground() {
@@ -131,8 +133,8 @@ class FloatingBubbleService : Service() {
             )
         }
         val notif: Notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Nexora Automator")
-            .setContentText("One-click icon ready")
+            .setContentTitle("Nexora Bubble")
+            .setContentText("Ready")
             .setSmallIcon(R.drawable.ic_logo)
             .build()
         startForeground(101, notif)
