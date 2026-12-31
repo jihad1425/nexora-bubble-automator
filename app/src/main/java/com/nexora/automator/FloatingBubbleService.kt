@@ -12,14 +12,16 @@ import android.os.Build
 import android.os.IBinder
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 
 class FloatingBubbleService : Service() {
 
     private lateinit var wm: WindowManager
-    private var bubbleView: TextView? = null
+    private var pillView: View? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -32,88 +34,122 @@ class FloatingBubbleService : Service() {
             @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
 
         val params = WindowManager.LayoutParams(
-            150, 150, type,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 400
+            gravity = Gravity.TOP or Gravity.END
+            x = 20
+            y = 480
         }
 
-        val bubble = TextView(this).apply {
-            text = "OFF"
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(18, 10, 18, 10)
             background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#D32F2F"))
+                cornerRadius = 999f
+                setColor(Color.parseColor("#E60F172A"))
+                setStroke(2, Color.parseColor("#334155"))
             }
         }
+
+        val dot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(16, 16).apply {
+                rightMargin = 10
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#EF4444"))
+            }
+        }
+
+        val statusTv = TextView(this).apply {
+            text = "OFF"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+        }
+
+        val stepTv = TextView(this).apply {
+            text = " · IDLE"
+            textSize = 11f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+
+        container.addView(dot)
+        container.addView(statusTv)
+        container.addView(stepTv)
 
         var dX = 0f
         var dY = 0f
         var moved = false
 
-        bubble.setOnTouchListener { v, event ->
+        container.setOnTouchListener { v, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    dX = params.x - event.rawX
+                    dX = params.x + event.rawX
                     dY = params.y - event.rawY
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     moved = true
-                    params.x = (event.rawX + dX).toInt()
-                    params.y = (event.rawY + dY).toInt()
+                    params.x = (dX - event.rawX).toInt().coerceAtLeast(0)
+                    params.y = (event.rawY + dY).toInt().coerceAtLeast(0)
                     wm.updateViewLayout(v, params)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) toggleState(bubble)
+                    if (!moved) toggle(dot, statusTv, stepTv)
                     true
                 }
                 else -> false
             }
         }
 
-        wm.addView(bubble, params)
-        bubbleView = bubble
+        wm.addView(container, params)
+        pillView = container
+    }
+
+    private fun toggle(dot: View, statusTv: TextView, stepTv: TextView) {
+        if (TaskRunner.isRunning) {
+            TaskRunner.stop()
+            (dot.background as GradientDrawable).setColor(Color.parseColor("#EF4444"))
+            statusTv.text = "OFF"
+            stepTv.text = " · STOP"
+        } else {
+            if (TaskRunner.currentRow == null && TaskRunner.queue.isEmpty()) {
+                stepTv.text = " · NO SHEET"
+                return
+            }
+            TaskRunner.isRunning = true
+            if (TaskRunner.step == BotStep.IDLE) TaskRunner.step = BotStep.CLICK_TASKS
+            (dot.background as GradientDrawable).setColor(Color.parseColor("#22C55E"))
+            statusTv.text = "ON"
+            stepTv.text = " · ${TaskRunner.step.name}"
+        }
     }
 
     private fun startAsForeground() {
-        val channelId = "nexora_bubble_channel"
+        val channelId = "nexora_pill_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
-                NotificationChannel(channelId, "Nexora Bubble", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(channelId, "Nexora Mini Tool", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val notif: Notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Nexora Bubble")
-            .setContentText("Floating bubble ready")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Nexora Mini Tool")
+            .setContentText("Floating control active")
+            .setSmallIcon(R.drawable.ic_logo)
             .build()
         startForeground(101, notif)
     }
 
-    private fun toggleState(bubble: TextView) {
-        if (TaskRunner.isRunning) {
-            TaskRunner.stop()
-            bubble.text = "OFF"
-            (bubble.background as GradientDrawable).setColor(Color.parseColor("#D32F2F"))
-        } else {
-            if (TaskRunner.currentRow == null && TaskRunner.queue.isEmpty()) return
-            TaskRunner.isRunning = true
-            if (TaskRunner.step == BotStep.IDLE) TaskRunner.step = BotStep.CLICK_TASKS
-            bubble.text = "ON"
-            (bubble.background as GradientDrawable).setColor(Color.parseColor("#2E7D32"))
-        }
-    }
-
     override fun onDestroy() {
-        bubbleView?.let { wm.removeView(it) }
+        pillView?.let { wm.removeView(it) }
         super.onDestroy()
     }
 
