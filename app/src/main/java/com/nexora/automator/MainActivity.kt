@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Button
 import android.widget.LinearLayout
@@ -23,11 +24,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var failedBox: TextView
     private var loadedRows: List<TaskRow> = emptyList()
 
-    private val pickCsv = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+    private val pickSheet = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         uri ?: return@registerForActivityResult
+        val fileName = getFileName(uri)
         contentResolver.openInputStream(uri)?.use { stream ->
-            loadedRows = SheetParser.parseCsv(stream)
-            Toast.makeText(this, "Loaded ${loadedRows.size} rows", Toast.LENGTH_SHORT).show()
+            loadedRows = SheetParser.parse(stream, fileName)
+            Toast.makeText(this, "Loaded ${loadedRows.size} rows ($fileName)", Toast.LENGTH_SHORT).show()
             refreshUi()
         }
     }
@@ -53,8 +55,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val pickBtn = Button(this).apply {
-            text = "CSV ফাইল সিলেক্ট করুন"
-            setOnClickListener { pickCsv.launch("text/*") }
+            text = "Excel (.xlsx) / CSV ফাইল সিলেক্ট করুন"
+            setOnClickListener { pickSheet.launch("*/*") }
         }
         val overlayBtn = Button(this).apply {
             text = "Overlay & Bubble চালু করুন"
@@ -110,6 +112,17 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshUi()
+    }
+
+    private fun getFileName(uri: Uri): String {
+        var name = ""
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) name = cursor.getString(idx) ?: ""
+            }
+        }
+        return name
     }
 
     private fun refreshUi() {
