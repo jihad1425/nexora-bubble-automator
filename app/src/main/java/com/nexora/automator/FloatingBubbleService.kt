@@ -5,153 +5,148 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.ImageView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 
 class FloatingBubbleService : Service() {
 
     private lateinit var wm: WindowManager
-    private var pillView: View? = null
+    private lateinit var params: WindowManager.LayoutParams
+    private var iconView: ImageView? = null
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         startAsForeground()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
 
+        val sizePx = (48 * resources.displayMetrics.density).toInt()
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else
             @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+        params = WindowManager.LayoutParams(
+            sizePx,
+            sizePx,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = 20
-            y = 480
+            x = (16 * resources.displayMetrics.density).toInt()
+            y = (320 * resources.displayMetrics.density).toInt()
         }
 
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(18, 10, 18, 10)
-            background = GradientDrawable().apply {
-                cornerRadius = 999f
-                setColor(Color.parseColor("#E60F172A"))
-                setStroke(2, Color.parseColor("#334155"))
-            }
+        val bubble = ImageView(this).apply {
+            setImageResource(R.drawable.ic_logo)
+            val pad = (8 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+            setBackgroundResource(R.drawable.bg_bubble_off)
         }
 
-        val dot = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(16, 16).apply {
-                rightMargin = 10
-            }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#EF4444"))
-            }
-        }
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var startX = 0
+        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var dragging = false
 
-        val statusTv = TextView(this).apply {
-            text = "OFF"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-        }
-
-        val stepTv = TextView(this).apply {
-            text = " · IDLE"
-            textSize = 11f
-            setTextColor(Color.parseColor("#94A3B8"))
-        }
-
-        container.addView(dot)
-        container.addView(statusTv)
-        container.addView(stepTv)
-
-        var dX = 0f
-        var dY = 0f
-        var moved = false
-
-        container.setOnTouchListener { v, event ->
+        bubble.setOnTouchListener { v, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    dX = params.x + event.rawX
-                    dY = params.y - event.rawY
-                    moved = false
+                    startX = params.x
+                    startY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    dragging = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    moved = true
-                    params.x = (dX - event.rawX).toInt().coerceAtLeast(0)
-                    params.y = (event.rawY + dY).toInt().coerceAtLeast(0)
-                    wm.updateViewLayout(v, params)
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (kotlin.math.hypot(dx, dy) > touchSlop) dragging = true
+                    if (dragging) {
+                        params.x = (startX - dx).toInt().coerceAtLeast(0)
+                        params.y = (startY + dy).toInt().coerceAtLeast(0)
+                        wm.updateViewLayout(v, params)
+                    }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) toggle(dot, statusTv, stepTv)
+                    if (!dragging) onOneClickToggle()
                     true
                 }
                 else -> false
             }
         }
 
-        wm.addView(container, params)
-        pillView = container
+        wm.addView(bubble, params)
+        iconView = bubble
+        syncBubbleState()
     }
 
-    private fun toggle(dot: View, statusTv: TextView, stepTv: TextView) {
-        if (TaskRunner.isRunning) {
-            TaskRunner.stop()
-            (dot.background as GradientDrawable).setColor(Color.parseColor("#EF4444"))
-            statusTv.text = "OFF"
-            stepTv.text = " · STOP"
-        } else {
-            if (TaskRunner.currentRow == null && TaskRunner.queue.isEmpty()) {
-                stepTv.text = " · NO SHEET"
-                return
+    private fun onOneClickToggle() {
+        if (!TaskRunner.isRunning && !BotAccessibilityService.isServiceEnabled()) {
+            Toast.makeText(this, "Accessibility চালু করুন", Toast.LENGTH_SHORT).show()
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            TaskRunner.isRunning = true
-            if (TaskRunner.step == BotStep.IDLE) TaskRunner.step = BotStep.CLICK_TASKS
-            (dot.background as GradientDrawable).setColor(Color.parseColor("#22C55E"))
-            statusTv.text = "ON"
-            stepTv.text = " · ${TaskRunner.step.name}"
+            startActivity(intent)
+            return
         }
+
+        val active = TaskRunner.toggleOneClick()
+        syncBubbleState()
+        if (active) {
+            BotAccessibilityService.instance?.startLoopNow()
+            Toast.makeText(this, "Automation ON", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Automation OFF", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun syncBubbleState() {
+        val v = iconView ?: return
+        v.setBackgroundResource(
+            if (TaskRunner.isRunning) R.drawable.bg_bubble_on else R.drawable.bg_bubble_off
+        )
     }
 
     private fun startAsForeground() {
-        val channelId = "nexora_pill_channel"
+        val channelId = "nexora_icon_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
-                NotificationChannel(channelId, "Nexora Mini Tool", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(channelId, "Nexora Icon", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val notif: Notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Nexora Mini Tool")
-            .setContentText("Floating control active")
+            .setContentTitle("Nexora Automator")
+            .setContentText("One-click icon ready")
             .setSmallIcon(R.drawable.ic_logo)
             .build()
         startForeground(101, notif)
     }
 
     override fun onDestroy() {
-        pillView?.let { wm.removeView(it) }
+        iconView?.let { wm.removeView(it) }
+        instance = null
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        var instance: FloatingBubbleService? = null
+    }
 }
