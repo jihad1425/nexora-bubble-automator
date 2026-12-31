@@ -8,22 +8,20 @@ import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Toast
 
 class BotAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
+    private var lastActionAt = 0L
     private var waitStartAt = 0L
-    private var lastHandledUid: String? = null
-    private var lastDuplicateSignature: String? = null
-    private var lastToastAt = 0L
+    private var stuckCount = 0
+    private var lastSentKey = ""
 
     private val loopRunnable = object : Runnable {
         override fun run() {
-            if (TaskRunner.isRunning) {
-                stepOnce()
-                handler.postDelayed(this, 1400)
-            }
+            if (!TaskRunner.isRunning) return
+            stepFriendly()
+            handler.postDelayed(this, 2400L)
         }
     }
 
@@ -35,141 +33,170 @@ class BotAccessibilityService : AccessibilityService() {
         if (!TaskRunner.isRunning) return
         val pkg = event?.packageName?.toString() ?: return
         if (pkg == packageName) return
-        handler.removeCallbacks(loopRunnable)
-        handler.postDelayed(loopRunnable, 500)
+        if (System.currentTimeMillis() - lastActionAt > 1800L) {
+            handler.removeCallbacks(loopRunnable)
+            handler.postDelayed(loopRunnable, 900L)
+        }
     }
 
     fun startLoopNow() {
         handler.removeCallbacks(loopRunnable)
-        handler.post(loopRunnable)
+        waitStartAt = 0L
+        stuckCount = 0
+        handler.postDelayed(loopRunnable, 600L)
     }
 
-    private fun notifyOnce(msg: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastToastAt > 4000) {
-            lastToastAt = now
-            handler.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
-        }
-    }
-
-    private fun stepOnce() {
+    private fun stepFriendly() {
         val row = TaskRunner.currentRow ?: run {
             TaskRunner.stop()
             FloatingBubbleService.instance?.syncBubbleState()
             return
         }
 
-        if (lastHandledUid != row.uid) {
-            lastHandledUid = row.uid
+        val now = System.currentTimeMillis()
+        if (now - lastActionAt < 2000L) return
+
+        val root = rootInActiveWindow ?: return
+        val text = collectAllText(root)
+        if (text.isBlank()) return
+
+        // ডুপ্লিকেট ধরা পড়লে 2FA/Cookies না পাঠিয়ে লাল লিস্টে নিয়ে /start দিয়ে নতুন করে শুরু
+        val isDuplicate =
+            text.contains("আগে থেকেই একবার সাবমিট করা হয়েছে", ignoreCase = true) ||
+                text.contains("ভিন্ন একটি সঠিক UID", ignoreCase = true) ||
+                text.contains("duplicate", ignoreCase = true) ||
+                text.contains("already submitted", ignoreCase = true)
+
+        if (isDuplicate) {
             waitStartAt = 0L
-        }
-
-        val root = rootInActiveWindow
-        if (root == null) {
-            notifyOnce("Screen node not readable")
-            return
-        }
-
-        val screenText = collectAllText(root)
-        if (screenText.isBlank()) return
-
-        // ১. ডুপ্লিকেট UID মেসেজ ধরলে সাথে সাথে Cancel -> Tasks -> Facebook Task -> 2FA+Cookies
-        val isDuplicateMsg =
-            screenText.contains("আগে থেকেই একবার সাবমিট করা হয়েছে", ignoreCase = true) ||
-                screenText.contains("ভিন্ন একটি সঠিক UID", ignoreCase = true) ||
-                screenText.contains("duplicate", ignoreCase = true) ||
-                screenText.contains("already submitted", ignoreCase = true) ||
-                screenText.contains("ডুপ্লিকেট", ignoreCase = true)
-
-        if (isDuplicateMsg) {
-            val sig = "${row.uid}:${screenText.takeLast(80).hashCode()}"
-            if (lastDuplicateSignature != sig) {
-                lastDuplicateSignature = sig
-                TaskRunner.onDuplicate(row.uid)
-                waitStartAt = 0L
-                TaskRunner.step = BotStep.IDLE // Cancel সম্পন্ন না হওয়া পর্যন্ত 2FA/Cookies পাঠাবে না
-            }
-
-            if (clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))) {
-                TaskRunner.step = BotStep.CLICK_TASKS
-                FloatingBubbleService.instance?.syncBubbleState()
-                return
-            }
-            // Cancel বাটন না পেলে /start দিয়ে রিকভার
-            if (sendMessage(root, "/start")) {
-                TaskRunner.step = BotStep.CLICK_TASKS
-            }
-            FloatingBubbleService.instance?.syncBubbleState()
-            return
-        }
-
-        // ২. সফল সাবমিশন
-        if (screenText.contains("submitted successfully", ignoreCase = true) ||
-            screenText.contains("successfully", ignoreCase = true)
-        ) {
-            TaskRunner.onSuccess(row.uid)
-            waitStartAt = 0L
-            lastDuplicateSignature = null
-            TaskRunner.step = BotStep.CLICK_TASKS
-            FloatingBubbleService.instance?.syncBubbleState()
-            return
-        }
-
-        // ৩. সাধারণ এরর হলে Cancel -> রিস্টার্ট (একই রো রিট্রাই)
-        if (screenText.contains("UID শুধু সংখ্যা", ignoreCase = true) && TaskRunner.step == BotStep.SEND_UID) {
+            stuckCount = 0
+            lastSentKey = ""
+            TaskRunner.recordDuplicate(row.uid)
             clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))
-            TaskRunner.step = BotStep.CLICK_TASKS
+            sendRawMessage(root, "/start")
+            lastActionAt = now
+            FloatingBubbleService.instance?.syncBubbleState()
             return
         }
 
-        // ৪. স্বাভাবিক স্টেপ-বাই-স্টেপ ফ্লো
+        // সফল সাবমিশন
+        if (text.contains("submitted successfully", ignoreCase = true) ||
+            text.contains("successfully", ignoreCase = true)
+        ) {
+            waitStartAt = 0L
+            stuckCount = 0
+            lastSentKey = ""
+            TaskRunner.recordSubmitted(row.uid)
+            lastActionAt = now
+            FloatingBubbleService.instance?.syncBubbleState()
+            return
+        }
+
+        // আলাদা/অচেনা বাটন বা সমস্যা হলে /start দিয়ে রিকভার
+        if (hasUnexpectedPrompt(text)) {
+            stuckCount = 0
+            lastSentKey = ""
+            clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))
+            if (sendRawMessage(root, "/start")) {
+                TaskRunner.step = BotStep.CLICK_TASKS
+                lastActionAt = now
+            }
+            FloatingBubbleService.instance?.syncBubbleState()
+            return
+        }
+
         when (TaskRunner.step) {
-            BotStep.SEND_START -> {
-                if (sendMessage(root, "/start")) TaskRunner.step = BotStep.CLICK_TASKS
+            BotStep.RESET_START -> {
+                clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))
+                if (sendRawMessage(root, "/start")) {
+                    TaskRunner.step = BotStep.CLICK_TASKS
+                    stuckCount = 0
+                    lastActionAt = now
+                }
             }
             BotStep.CLICK_TASKS -> {
-                if (clickAnyText(root, listOf("Tasks"))) TaskRunner.step = BotStep.CLICK_FB_TASK
+                if (clickAnyText(root, listOf("Tasks"))) {
+                    TaskRunner.step = BotStep.CLICK_FB_TASK
+                    stuckCount = 0
+                    lastActionAt = now
+                } else {
+                    recoverWithStart(root, now)
+                }
             }
             BotStep.CLICK_FB_TASK -> {
-                if (clickAnyText(root, listOf("Facebook Task"))) TaskRunner.step = BotStep.CLICK_2FA_COOKIES
+                if (clickAnyText(root, listOf("Facebook Task"))) {
+                    TaskRunner.step = BotStep.CLICK_2FA_COOKIES
+                    stuckCount = 0
+                    lastActionAt = now
+                } else {
+                    recoverWithStart(root, now)
+                }
             }
             BotStep.CLICK_2FA_COOKIES -> {
                 if (clickAnyText(root, listOf("FB 2FA+Cookies", "2FA+Cookies"))) {
                     TaskRunner.step = BotStep.SEND_UID
+                    stuckCount = 0
+                    lastActionAt = now
+                } else {
+                    recoverWithStart(root, now)
                 }
             }
             BotStep.SEND_UID -> {
-                if (sendMessage(root, row.uid)) TaskRunner.step = BotStep.SEND_2FA
+                if (sendOnce(root, row.uid, "${row.uid}:uid")) {
+                    TaskRunner.step = BotStep.SEND_2FA
+                    lastActionAt = now
+                }
             }
             BotStep.SEND_2FA -> {
-                if (sendMessage(root, row.twoFa)) TaskRunner.step = BotStep.SEND_COOKIES
+                if (sendOnce(root, row.twoFa, "${row.uid}:2fa")) {
+                    TaskRunner.step = BotStep.SEND_COOKIES
+                    lastActionAt = now
+                }
             }
             BotStep.SEND_COOKIES -> {
-                if (sendMessage(root, row.cookies)) TaskRunner.step = BotStep.CLICK_OK_DONE
+                if (sendOnce(root, row.cookies, "${row.uid}:cookies")) {
+                    TaskRunner.step = BotStep.CLICK_OK_DONE
+                    lastActionAt = now
+                }
             }
             BotStep.CLICK_OK_DONE -> {
                 if (clickAnyText(root, listOf("OK Done (2FA+Cookies)", "OK Done"))) {
                     TaskRunner.step = BotStep.WAIT_RESULT
-                    waitStartAt = System.currentTimeMillis()
+                    waitStartAt = now
+                    lastActionAt = now
                 }
             }
             BotStep.WAIT_RESULT -> {
-                if (waitStartAt == 0L) waitStartAt = System.currentTimeMillis()
-                if (System.currentTimeMillis() - waitStartAt > 15000) {
+                if (waitStartAt == 0L) waitStartAt = now
+                if (now - waitStartAt > 18000L) {
                     waitStartAt = 0L
-                    if (TaskRunner.onErrorOrTimeout()) {
-                        clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))
-                        TaskRunner.step = BotStep.CLICK_TASKS
-                    }
+                    lastSentKey = ""
+                    TaskRunner.restartCurrentWithStart()
+                    lastActionAt = now
                 }
             }
-            BotStep.IDLE -> {
-                if (clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))) {
-                    TaskRunner.step = BotStep.CLICK_TASKS
-                }
-            }
+            BotStep.IDLE -> Unit
         }
+
         FloatingBubbleService.instance?.syncBubbleState()
+    }
+
+    private fun hasUnexpectedPrompt(text: String): Boolean {
+        return text.contains("UID শুধু সংখ্যা", ignoreCase = true) ||
+            text.contains("invalid", ignoreCase = true) ||
+            text.contains("error", ignoreCase = true)
+    }
+
+    private fun recoverWithStart(root: AccessibilityNodeInfo, now: Long) {
+        stuckCount++
+        lastActionAt = now
+        if (stuckCount >= 2) {
+            stuckCount = 0
+            lastSentKey = ""
+            clickAnyText(root, listOf("Cancel / বাতিল", "Cancel", "বাতিল"))
+            sendRawMessage(root, "/start")
+            TaskRunner.step = BotStep.CLICK_TASKS
+        }
     }
 
     private fun clickAnyText(root: AccessibilityNodeInfo, queries: List<String>): Boolean {
@@ -189,12 +216,19 @@ class BotAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun sendMessage(root: AccessibilityNodeInfo, text: String): Boolean {
+    private fun sendOnce(root: AccessibilityNodeInfo, text: String, key: String): Boolean {
+        if (text.isBlank() || key == lastSentKey) return false
+        val ok = sendRawMessage(root, text)
+        if (ok) lastSentKey = key
+        return ok
+    }
+
+    private fun sendRawMessage(root: AccessibilityNodeInfo, text: String): Boolean {
         if (text.isBlank()) return false
         val edit = findEditText(root) ?: return false
 
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("bot_input", text))
+        cm.setPrimaryClip(ClipData.newPlainText("nexora_value", text))
 
         edit.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
