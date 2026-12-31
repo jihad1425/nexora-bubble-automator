@@ -21,6 +21,13 @@ class BotAccessibilityService : AccessibilityService() {
     private var cancelSentForToken = ""
     private var lastScreenHashForRow = 0
     private val sentStepsForToken = HashSet<String>()
+    private val duplicateTokens = HashSet<String>()
+
+    companion object {
+        private const val OK_DONE_TEXT = "OK Done (2FA+Cookies)"
+        var instance: BotAccessibilityService? = null
+        fun isServiceEnabled(): Boolean = instance != null
+    }
 
     private val loopRunnable = object : Runnable {
         override fun run() {
@@ -55,6 +62,7 @@ class BotAccessibilityService : AccessibilityService() {
         if (activeSessionId != TaskRunner.sessionId) {
             activeSessionId = TaskRunner.sessionId
             sentStepsForToken.clear()
+            duplicateTokens.clear()
             activeRowToken = ""
             cancelSentForToken = ""
             lastScreenHashForRow = 0
@@ -93,7 +101,7 @@ class BotAccessibilityService : AccessibilityService() {
         val recentHash = recentChunk.hashCode()
         val uidAlreadySent = sentStepsForToken.contains("$rowToken:UID")
 
-        // ১. শুধু বর্তমান UID পাঠানোর পর নতুন ডুপ্লিকেট রিপ্লাই এলেই Duplicate
+        // ১. ডুপ্লিকেট ধরা পড়লে: OK Done পাঠাবে না, Duplicate লগ করে Cancel -> Tasks
         val isFreshDuplicate =
             uidAlreadySent &&
                 recentHash != lastScreenHashForRow &&
@@ -106,6 +114,7 @@ class BotAccessibilityService : AccessibilityService() {
 
         if (isFreshDuplicate) {
             lastScreenHashForRow = recentHash
+            duplicateTokens.add(rowToken)
             waitStartAt = 0L
             TaskRunner.recordDuplicate(row)
             if (cancelSentForToken != rowToken) {
@@ -216,7 +225,14 @@ class BotAccessibilityService : AccessibilityService() {
             }
 
             BotStep.CLICK_OK_DONE -> {
-                if (clickAnyText(root, listOf("OK Done (2FA+Cookies)", "OK Done"))) {
+                // ডুপ্লিকেট হলে এখানে আর OK Done (2FA+Cookies) পেস্ট করবে না
+                if (duplicateTokens.contains(rowToken)) {
+                    TaskRunner.step = BotStep.CLICK_TASKS
+                    stepStartedAt = now
+                    lastActionAt = now
+                    return
+                }
+                if (sendOnce(root, OK_DONE_TEXT, "$rowToken:OK_DONE")) {
                     TaskRunner.step = BotStep.WAIT_RESULT
                     waitStartAt = now
                     lastActionAt = now
@@ -340,10 +356,5 @@ class BotAccessibilityService : AccessibilityService() {
         handler.removeCallbacks(loopRunnable)
         instance = null
         super.onDestroy()
-    }
-
-    companion object {
-        var instance: BotAccessibilityService? = null
-        fun isServiceEnabled(): Boolean = instance != null
     }
 }
